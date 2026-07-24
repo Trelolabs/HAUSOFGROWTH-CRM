@@ -36,6 +36,34 @@ function toRecipientError(err: unknown): string {
   return raw.length > 300 ? `${raw.slice(0, 300)}…` : raw
 }
 
+// Resend returns this error name (HTTP 429) when the account's requests/sec
+// cap is exceeded. Under a large concurrent burst (e.g. attachment sends),
+// the rejection sometimes arrives as a dropped connection or a non-JSON body
+// (proxy/gateway text) instead of a clean 429 — those recipients were also
+// never actually sent, so treat them the same: retry, don't mark FAILED.
+function isRateLimited(err: unknown): boolean {
+  const name = (err as { name?: string })?.name
+  if (name === 'rate_limit_exceeded' || name === 'SyntaxError') return true
+  const message = err instanceof Error ? err.message : String(err ?? '')
+  return /rate limit|is not valid json|fetch failed|ECONNRESET|socket hang up/i.test(message)
+}
+
+// Runs `fn` over `items` with at most `limit` in flight at once. Large
+// attachments make an unthrottled Promise.all fan-out (all recipients at
+// once) blow way past Resend's requests/sec cap and saturate the network —
+// this keeps the attachments send path within the same rate the queue
+// limiter already enforces between jobs.
+async function runLimited<T>(items: T[], limit: number, fn: (item: T, index: number) => Promise<void>) {
+  let next = 0
+  async function worker() {
+    while (next < items.length) {
+      const i = next++
+      await fn(items[i], i)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+}
+
 interface SentRecipient {
   recipientId: string
   // Resend's email_id, stored so webhooks can be matched to this exact row.
@@ -89,7 +117,7 @@ async function persistOutcomes(
   }
 }
 
-emailQueue.process(5, async (job) => {
+emailQueue.process(2, async (job) => {
   const { campaignId, recipients, attachments } = job.data as EmailJobData
 
   const batchPayload = recipients.map((r) => ({
@@ -113,24 +141,38 @@ emailQueue.process(5, async (job) => {
 
   // ponytail: Resend's batch API silently drops attachments, so attachment
   // campaigns fall back to per-recipient sends instead of one batch call.
+  // Recipients Resend rate-limited (never actually sent) — requeued below
+  // instead of marked FAILED, so a throttling burst doesn't kill real sends.
+  const rateLimited: EmailRecipient[] = []
+
   if (attachments?.length) {
-    await Promise.all(
-      recipients.map(async (r, i) => {
-        try {
-          const result = await resendClient.emails.send(batchPayload[i])
-          if (result.error) throw new Error(result.error.message)
-          sent.push({ recipientId: r.recipientId, providerMessageId: result.data?.id ?? null })
-        } catch (err) {
-          failed.push({ id: r.recipientId, reason: toRecipientError(err) })
+    await runLimited(recipients, 2, async (r, i) => {
+      try {
+        const result = await resendClient.emails.send(batchPayload[i])
+        if (result.error) {
+          const e = new Error(result.error.message)
+          e.name = result.error.name
+          throw e
         }
-      })
-    )
+        sent.push({ recipientId: r.recipientId, providerMessageId: result.data?.id ?? null })
+      } catch (err) {
+        if (isRateLimited(err)) {
+          rateLimited.push(r)
+          return
+        }
+        failed.push({ id: r.recipientId, reason: toRecipientError(err) })
+      }
+    })
   } else {
     try {
       // batchResult.data is CreateBatchSuccessResponse | null
       // CreateBatchSuccessResponse.data is the actual array of { id: string }
       const batchResult = await resendClient.batch.send(batchPayload)
-      if (batchResult.error) throw new Error(batchResult.error.message)
+      if (batchResult.error) {
+        const e = new Error(batchResult.error.message)
+        e.name = batchResult.error.name
+        throw e
+      }
 
       const confirmedIds = batchResult.data?.data ?? []
       recipients.forEach((r, i) => {
@@ -139,10 +181,22 @@ emailQueue.process(5, async (job) => {
         else failed.push({ id: r.recipientId, reason: 'Not confirmed by Resend' })
       })
     } catch (err) {
+      if (isRateLimited(err)) {
+        // Nothing in this batch was sent — rethrow so Bull's own
+        // attempts/backoff retries the whole job untouched, instead of
+        // permanently failing recipients Resend never actually rejected.
+        throw err
+      }
       // The whole batch was rejected by Resend — a genuine send failure.
       batchError = toRecipientError(err)
       for (const r of recipients) failed.push({ id: r.recipientId, reason: batchError })
     }
+  }
+
+  // Rate-limited recipients from the attachments path: requeue with a short
+  // delay rather than failing them or blocking the already-sent recipients.
+  if (rateLimited.length) {
+    await emailQueue.add({ campaignId, recipients: rateLimited, attachments }, { delay: 2000 })
   }
 
   const sentCount = sent.length
@@ -178,6 +232,33 @@ emailQueue.process(5, async (job) => {
   return { sentCount, failedCount, batchError }
 })
 
-emailQueue.on('failed', (job, err) => {
+emailQueue.on('failed', async (job, err) => {
   console.error(`[emailQueue] Job ${job.id} failed after all retries:`, err.message)
+
+  // All Bull attempts (including rate-limit retries) are exhausted — these
+  // recipients would otherwise stay PENDING forever. Mark them FAILED so the
+  // campaign can complete and the reason is visible in the UI.
+  const attemptsMax = job.opts.attempts ?? 1
+  if (job.attemptsMade >= attemptsMax) {
+    const { campaignId, recipients } = job.data as EmailJobData
+    const reason = isRateLimited(err) ? 'Rate limited by Resend — retries exhausted' : toRecipientError(err)
+    await prisma.campaignRecipient.updateMany({
+      where: { id: { in: recipients.map((r) => r.recipientId) }, status: RecipientStatus.PENDING },
+      data: { status: RecipientStatus.FAILED, errorMessage: reason },
+    })
+    await prisma.campaign.update({
+      where: { id: campaignId },
+      data: { failedCount: { increment: recipients.length } },
+    })
+    const campaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      select: { sentCount: true, failedCount: true, totalCount: true },
+    })
+    if (campaign && campaign.sentCount + campaign.failedCount >= campaign.totalCount) {
+      await prisma.campaign.update({
+        where: { id: campaignId },
+        data: { status: CampaignStatus.COMPLETED, completedAt: new Date() },
+      })
+    }
+  }
 })
