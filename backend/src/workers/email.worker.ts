@@ -64,6 +64,33 @@ async function runLimited<T>(items: T[], limit: number, fn: (item: T, index: num
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
 }
 
+// Campaign.sentCount/failedCount are denormalized counters that can drift
+// from the real per-recipient rows (lost increments, historical bugs, etc —
+// see CLAUDE.md: recipient rows are the source of truth for reconciliation).
+// Deciding "is this campaign done" from the drifted counters can leave a
+// campaign stuck in SENDING forever even after every recipient is actually
+// processed. Always recompute from CampaignRecipient rows instead, and
+// self-heal the counters to match while we're at it.
+async function checkCampaignCompletion(campaignId: string, totalCount: number): Promise<void> {
+  const grouped = await prisma.campaignRecipient.groupBy({
+    by: ['status'],
+    where: { campaignId },
+    _count: true,
+  })
+  const countOf = (s: RecipientStatus) => grouped.find((g) => g.status === s)?._count ?? 0
+  const sentCount = countOf(RecipientStatus.SENT)
+  const failedCount = countOf(RecipientStatus.FAILED)
+  const bouncedCount = countOf(RecipientStatus.BOUNCED)
+  const pendingCount = countOf(RecipientStatus.PENDING)
+
+  if (sentCount + failedCount + bouncedCount < totalCount && pendingCount > 0) return
+
+  await prisma.campaign.update({
+    where: { id: campaignId },
+    data: { sentCount, failedCount, bouncedCount, status: CampaignStatus.COMPLETED, completedAt: new Date() },
+  })
+}
+
 interface SentRecipient {
   recipientId: string
   // Resend's email_id, stored so webhooks can be matched to this exact row.
@@ -219,15 +246,9 @@ emailQueue.process(2, async (job) => {
   // Mark campaign complete if all recipients are processed
   const campaign = await prisma.campaign.findUnique({
     where: { id: campaignId },
-    select: { sentCount: true, failedCount: true, totalCount: true },
+    select: { totalCount: true },
   })
-
-  if (campaign && campaign.sentCount + campaign.failedCount >= campaign.totalCount) {
-    await prisma.campaign.update({
-      where: { id: campaignId },
-      data: { status: CampaignStatus.COMPLETED, completedAt: new Date() },
-    })
-  }
+  if (campaign) await checkCampaignCompletion(campaignId, campaign.totalCount)
 
   return { sentCount, failedCount, batchError }
 })
@@ -246,19 +267,10 @@ emailQueue.on('failed', async (job, err) => {
       where: { id: { in: recipients.map((r) => r.recipientId) }, status: RecipientStatus.PENDING },
       data: { status: RecipientStatus.FAILED, errorMessage: reason },
     })
-    await prisma.campaign.update({
-      where: { id: campaignId },
-      data: { failedCount: { increment: recipients.length } },
-    })
     const campaign = await prisma.campaign.findUnique({
       where: { id: campaignId },
-      select: { sentCount: true, failedCount: true, totalCount: true },
+      select: { totalCount: true },
     })
-    if (campaign && campaign.sentCount + campaign.failedCount >= campaign.totalCount) {
-      await prisma.campaign.update({
-        where: { id: campaignId },
-        data: { status: CampaignStatus.COMPLETED, completedAt: new Date() },
-      })
-    }
+    if (campaign) await checkCampaignCompletion(campaignId, campaign.totalCount)
   }
 })
