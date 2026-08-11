@@ -21,8 +21,6 @@ npm run db:studio    # Prisma Studio GUI
 npm run db:reset     # drop + re-migrate (destructive)
 
 # Run the one-off status reconciliation script:
-npx ts-node src/scripts/reconcile-resend-statuses.ts            # dry run
-npx ts-node src/scripts/reconcile-resend-statuses.ts --apply    # fix drifted campaign counters
 ```
 
 ### Frontend (`cd frontend`)
@@ -42,20 +40,20 @@ Bulk campaigns move through a multi-step wizard backed by these backend stages:
 1. **Parse** (`POST /api/campaigns/parse-file`) — `upload.middleware.ts` (multer) writes the CSV/Excel to `/tmp/crm-uploads`, then `fileParser.service.ts` streams it (papaparse / xlsx), normalizes headers (case-insensitive; see `NAME_HEADERS`/`EMAIL_HEADERS`/`PHONE_HEADERS`), and stores parsed rows in a **Redis session with 1-hour TTL**. The uploaded file is deleted after parse; the `sessionId` is the only bridge between steps.
 2. **Validate** (`validate-emails` / `validate-phones`) — `emailValidator.service.ts` (AbstractAPI, treats all valid if no key) / `phoneValidator.service.ts` (libphonenumber-js, synchronous).
 3. **Create + Send** (`POST /api/campaigns`, `POST /api/campaigns/:id/send`) — reads the Redis session, persists `CampaignRecipient` rows, and enqueues Bull jobs (batched ~100 recipients/job).
-4. **Workers** (`workers/email.worker.ts`, `workers/sms.worker.ts`) — registered via side-effectful imports in `server.ts`. Email uses Resend `batch.send` (5 concurrent); SMS uses Twilio with `Promise.allSettled`.
+4. **Workers** (`workers/email.worker.ts`, `workers/sms.worker.ts`) — registered via side-effectful imports in `server.ts`. Email uses Nodemailer over Gmail SMTP with conservative concurrency; SMS uses Twilio with `Promise.allSettled`.
 5. **Progress** (`GET /api/campaigns/:id/progress`) — frontend polls every ~2s; reads only counter fields on `Campaign` (no joins).
 
 ### Worker correctness invariants (do not break these)
 `email.worker.ts` encodes hard-won fixes — read its comments before editing:
-- **Outcomes are resolved purely from the Resend response first, then persisted once.** Persistence/DB errors must never reclassify an email Resend already accepted as failed.
+- **Outcomes are resolved purely from the SMTP response first, then persisted once.** Persistence/DB errors must never reclassify an email already accepted by SMTP as failed.
 - **DB writes are grouped** (`updateMany` per distinct outcome, plus a single `unnest()` raw update to backfill per-row `providerMessageId`). This is deliberate to avoid exhausting the pooled DB connection (`connection_limit=3`), which previously timed out and falsely flipped SENT→FAILED.
-- **Attachments bypass batch send**: Resend's batch API silently drops attachments, so attachment campaigns fall back to per-recipient `emails.send`.
+- **Attachments are decoded from stored base64 and sent per recipient** through Nodemailer.
 - `toRecipientError()` scrubs internal ORM/pool errors into "Temporary sending error" so infra failures aren't shown to users.
 - Template personalization: `{{name}}` is replaced (case-insensitive) at send time.
 
 ### Provider webhooks (`routes/webhooks.routes.ts`)
 - `POST /api/webhooks/lead` — inbound lead from landing page; **always returns HTTP 200** so the landing page never times out.
-- `POST /api/webhooks/resend` / `/twilio` — delivery/bounce callbacks. Recipients are matched via `CampaignRecipient.providerMessageId` (Resend `email_id`), NOT by email address (ambiguous across re-sends). Resend webhooks are Svix-signed; `app.ts` preserves the raw request body (`req.rawBody`) so signatures can be verified over untouched bytes. `RESEND_WEBHOOK_SECRET` enables verification when set.
+- `POST /api/webhooks/twilio` — SMS delivery callbacks. Gmail SMTP does not provide a delivery webhook, so email `SENT` means accepted by Gmail's SMTP server.
 
 ### Backend conventions
 - Layering: `routes/ → controllers/ → services/`. Controllers wrap handlers in `asyncHandler`; errors use `ApiError` and are formatted by `error.middleware.ts`. Responses use `ApiResponse` (shape: `{ success, data, meta? }`).
@@ -77,4 +75,4 @@ Bulk campaigns move through a multi-step wizard backed by these backend stages:
 - **Frontend → Vercel** (deploy the `frontend/` directory; set `NEXT_PUBLIC_API_URL`).
 
 ## Env vars
-Backend requires (validated by Zod, see `config/env.ts`): `DATABASE_URL`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `ABSTRACT_API_KEY`; optional: `REDIS_URL` (or `REDIS_HOST`/`REDIS_PORT`), `RESEND_WEBHOOK_SECRET`, `FRONTEND_URL`, `PORT`. Frontend: `NEXT_PUBLIC_API_URL`.
+Backend requires (validated by Zod, see `config/env.ts`): `DATABASE_URL`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `ABSTRACT_API_KEY`; optional: `SMTP_HOST`, `SMTP_PORT`, `REDIS_URL` (or `REDIS_HOST`/`REDIS_PORT`), `FRONTEND_URL`, `PORT`. Frontend: `NEXT_PUBLIC_API_URL`.

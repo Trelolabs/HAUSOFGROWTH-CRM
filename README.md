@@ -11,7 +11,7 @@ A marketing agency CRM for managing leads and running bulk email/SMS campaigns.
 | Database | PostgreSQL via Prisma ORM |
 | Queue | Bull (Redis-backed job queue) |
 | Session store | Redis (file parse sessions, 1-hour TTL) |
-| Email delivery | Resend |
+| Email delivery | Gmail SMTP via Nodemailer |
 | SMS delivery | Twilio |
 | Deployment | Frontend → Vercel · Backend → Fly.io |
 
@@ -58,7 +58,7 @@ crm/
 - Node.js ≥ 18
 - PostgreSQL
 - Redis
-- A [Resend](https://resend.com) API key (email)
+- A dedicated Gmail account with 2-Step Verification and an App Password (email)
 - A [Twilio](https://twilio.com) account (SMS)
 - _(Optional)_ An [AbstractAPI](https://www.abstractapi.com/email-validation-api) key for email deliverability checks
 
@@ -85,8 +85,11 @@ cd ../frontend && npm install
 DATABASE_URL=postgresql://user:password@localhost:5432/crm
 REDIS_URL=redis://localhost:6379
 
-RESEND_API_KEY=re_xxxxxxxxxxxx
-RESEND_FROM_EMAIL=you@yourdomain.com
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=your-dedicated-gmail@gmail.com
+SMTP_PASS=your-16-character-app-password
+SMTP_FROM=your-dedicated-gmail@gmail.com
 
 TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxxxxxx
 TWILIO_AUTH_TOKEN=xxxxxxxxxxxxxxxxxx
@@ -176,7 +179,7 @@ fly deploy
 Set secrets on Fly:
 
 ```bash
-fly secrets set DATABASE_URL="..." REDIS_URL="..." RESEND_API_KEY="..." \
+fly secrets set DATABASE_URL="..." REDIS_URL="..." SMTP_USER="..." SMTP_PASS="..." \
   TWILIO_ACCOUNT_SID="..." TWILIO_AUTH_TOKEN="..." TWILIO_FROM_NUMBER="..."
 ```
 

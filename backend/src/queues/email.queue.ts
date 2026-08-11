@@ -5,10 +5,8 @@ export const emailQueue = new Bull('email-campaign', {
   redis: env.REDIS_URL
     ? env.REDIS_URL
     : { host: env.REDIS_HOST, port: env.REDIS_PORT, maxRetriesPerRequest: null, enableReadyCheck: false },
-  // Resend's default account rate limit is 2 requests/sec (docs:
-  // resend.com/docs/knowledge-base/account-quotas-and-limits#rate-limits).
-  // Exceeding it returns 429s that email.worker.ts must retry, not fail —
-  // but staying under the limit here avoids most of those retries.
+  // Keep a conservative send rate for Gmail SMTP. Temporary provider
+  // throttling is retried by email.worker.ts instead of failing recipients.
   limiter: { max: 2, duration: 1000 },
   defaultJobOptions: {
     attempts: 3,

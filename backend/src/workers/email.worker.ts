@@ -1,7 +1,9 @@
 import { emailQueue } from '../queues/email.queue'
-import { resendClient } from '../config/resend'
 import { prisma } from '../config/db'
 import { env } from '../config/env'
+import { smtpFrom, smtpTransport } from '../config/smtp'
+import { sendSmtpEmail } from '../services/smtpEmail.service'
+import { isTemporarySmtpError } from '../services/smtp.retry'
 import { CampaignStatus, RecipientStatus } from '../types/prisma'
 
 interface EmailRecipient {
@@ -36,23 +38,17 @@ function toRecipientError(err: unknown): string {
   return raw.length > 300 ? `${raw.slice(0, 300)}…` : raw
 }
 
-// Resend returns this error name (HTTP 429) when the account's requests/sec
-// cap is exceeded. Under a large concurrent burst (e.g. attachment sends),
-// the rejection sometimes arrives as a dropped connection or a non-JSON body
-// (proxy/gateway text) instead of a clean 429 — those recipients were also
-// never actually sent, so treat them the same: retry, don't mark FAILED.
+// SMTP providers use temporary 4xx responses and connection failures when
+// they are throttling or temporarily unavailable. Those recipients were not
+// confirmed as sent, so retry them instead of marking them FAILED.
 function isRateLimited(err: unknown): boolean {
-  const name = (err as { name?: string })?.name
-  if (name === 'rate_limit_exceeded' || name === 'SyntaxError') return true
-  const message = err instanceof Error ? err.message : String(err ?? '')
-  return /rate limit|is not valid json|fetch failed|ECONNRESET|socket hang up/i.test(message)
+  return isTemporarySmtpError(err)
 }
 
 // Runs `fn` over `items` with at most `limit` in flight at once. Large
-// attachments make an unthrottled Promise.all fan-out (all recipients at
-// once) blow way past Resend's requests/sec cap and saturate the network —
-// this keeps the attachments send path within the same rate the queue
-// limiter already enforces between jobs.
+// Sending one SMTP message per recipient means an unthrottled Promise.all
+// fan-out can trigger provider throttling and saturate the network. Keep the
+// same small concurrency limit for regular and attachment sends.
 async function runLimited<T>(items: T[], limit: number, fn: (item: T, index: number) => Promise<void>) {
   let next = 0
   async function worker() {
@@ -93,7 +89,8 @@ async function checkCampaignCompletion(campaignId: string, totalCount: number): 
 
 interface SentRecipient {
   recipientId: string
-  // Resend's email_id, stored so webhooks can be matched to this exact row.
+  // Nodemailer's message id is retained for logging and future provider
+  // integrations; SMTP itself does not provide delivery webhooks.
   providerMessageId: string | null
 }
 
@@ -112,7 +109,7 @@ async function persistOutcomes(
       data: { status: RecipientStatus.SENT, sentAt },
     })
 
-    // Backfill the per-row Resend id in a SINGLE statement via unnest() so we
+    // Backfill the per-row SMTP message id in a SINGLE statement via unnest() so we
     // stay pool-safe (updateMany can't set a different value per row).
     const withId = sent.filter((s) => s.providerMessageId)
     if (withId.length) {
@@ -147,83 +144,36 @@ async function persistOutcomes(
 emailQueue.process(2, async (job) => {
   const { campaignId, recipients, attachments } = job.data as EmailJobData
 
-  const batchPayload = recipients.map((r) => ({
-    from: `Haus of Growth <${env.RESEND_FROM_EMAIL}>`,
-    to: [r.email],
-    subject: r.subject,
-    ...(r.bodyType === 'HTML'
-      ? { html: r.htmlContent!.replace(/\{\{name\}\}/gi, r.name) }
-      : { text: r.textContent!.replace(/\{\{name\}\}/gi, r.name) }),
-    ...(attachments?.length ? { attachments } : {}),
-  }))
-
   const now = new Date()
   let batchError: string | null = null
 
-  // Resolve the outcome of every recipient PURELY from the provider response
+  // Resolve the outcome of every recipient PURELY from the SMTP response
   // first, then persist once. Persistence errors must never be able to
-  // reclassify an email that Resend already accepted as "failed".
+  // reclassify an email that the SMTP server already accepted as "failed".
   const sent: SentRecipient[] = []
   const failed: { id: string; reason: string }[] = []
 
-  // ponytail: Resend's batch API silently drops attachments, so attachment
-  // campaigns fall back to per-recipient sends instead of one batch call.
-  // Recipients Resend rate-limited (never actually sent) — requeued below
-  // instead of marked FAILED, so a throttling burst doesn't kill real sends.
+  // SMTP sends are always per-recipient. Recipients temporarily throttled by
+  // the provider are requeued below instead of marked FAILED.
   const rateLimited: EmailRecipient[] = []
 
-  if (attachments?.length) {
-    await runLimited(recipients, 2, async (r, i) => {
-      try {
-        const result = await resendClient.emails.send(batchPayload[i])
-        if (result.error) {
-          const e = new Error(result.error.message)
-          e.name = result.error.name
-          throw e
-        }
-        sent.push({ recipientId: r.recipientId, providerMessageId: result.data?.id ?? null })
-      } catch (err) {
-        if (isRateLimited(err)) {
-          rateLimited.push(r)
-          return
-        }
-        failed.push({ id: r.recipientId, reason: toRecipientError(err) })
-      }
-    })
-  } else {
+  await runLimited(recipients, 2, async (r) => {
     try {
-      // batchResult.data is CreateBatchSuccessResponse | null
-      // CreateBatchSuccessResponse.data is the actual array of { id: string }
-      const batchResult = await resendClient.batch.send(batchPayload)
-      if (batchResult.error) {
-        const e = new Error(batchResult.error.message)
-        e.name = batchResult.error.name
-        throw e
-      }
-
-      const confirmedIds = batchResult.data?.data ?? []
-      recipients.forEach((r, i) => {
-        const messageId = confirmedIds[i]?.id
-        if (messageId) sent.push({ recipientId: r.recipientId, providerMessageId: messageId })
-        else failed.push({ id: r.recipientId, reason: 'Not confirmed by Resend' })
-      })
+      const result = await sendSmtpEmail(smtpTransport, r, smtpFrom ?? env.SMTP_USER ?? '', attachments)
+      sent.push({ recipientId: r.recipientId, providerMessageId: result.messageId ?? null })
     } catch (err) {
       if (isRateLimited(err)) {
-        // Nothing in this batch was sent — rethrow so Bull's own
-        // attempts/backoff retries the whole job untouched, instead of
-        // permanently failing recipients Resend never actually rejected.
-        throw err
+        rateLimited.push(r)
+        return
       }
-      // The whole batch was rejected by Resend — a genuine send failure.
-      batchError = toRecipientError(err)
-      for (const r of recipients) failed.push({ id: r.recipientId, reason: batchError })
+      failed.push({ id: r.recipientId, reason: toRecipientError(err) })
     }
-  }
+  })
 
   // Rate-limited recipients from the attachments path: requeue with a short
   // delay rather than failing them or blocking the already-sent recipients.
   if (rateLimited.length) {
-    await emailQueue.add({ campaignId, recipients: rateLimited, attachments }, { delay: 2000 })
+    await emailQueue.add({ campaignId, recipients: rateLimited, attachments }, { delay: 5000 })
   }
 
   const sentCount = sent.length
@@ -262,7 +212,7 @@ emailQueue.on('failed', async (job, err) => {
   const attemptsMax = job.opts.attempts ?? 1
   if (job.attemptsMade >= attemptsMax) {
     const { campaignId, recipients } = job.data as EmailJobData
-    const reason = isRateLimited(err) ? 'Rate limited by Resend — retries exhausted' : toRecipientError(err)
+    const reason = isRateLimited(err) ? 'SMTP provider temporarily unavailable — retries exhausted' : toRecipientError(err)
     await prisma.campaignRecipient.updateMany({
       where: { id: { in: recipients.map((r) => r.recipientId) }, status: RecipientStatus.PENDING },
       data: { status: RecipientStatus.FAILED, errorMessage: reason },

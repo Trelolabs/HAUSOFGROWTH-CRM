@@ -4,7 +4,7 @@
 Full-stack marketing agency CRM built from scratch.
 - **Backend**: Express.js + TypeScript + Prisma + PostgreSQL + Bull + Redis
 - **Frontend**: Next.js 14 App Router + TypeScript + shadcn/ui (dark theme)
-- **Email**: Resend SDK (batch via Bull workers)
+- **Email**: Nodemailer over Gmail SMTP (via Bull workers)
 - **SMS**: Twilio SDK (via Bull workers)
 
 ---
@@ -21,7 +21,7 @@ Full-stack marketing agency CRM built from scratch.
 
 - [x] **Step 1** — `backend/package.json` + `backend/tsconfig.json`
 - [x] **Step 2** — `backend/prisma/schema.prisma` (full schema, all models + enums)
-- [x] **Step 3** — `backend/src/config/` (env.ts, db.ts, redis.ts, resend.ts, twilio.ts)
+- [x] **Step 3** — `backend/src/config/` (env.ts, db.ts, redis.ts, smtp.ts, twilio.ts)
 - [x] **Step 4** — `backend/src/utils/` (ApiError.ts, ApiResponse.ts, asyncHandler.ts)
 - [x] **Step 5** — `backend/src/middleware/` (error.middleware.ts, upload.middleware.ts, validate.middleware.ts)
 - [x] **Step 6** — `backend/src/app.ts` + `backend/src/server.ts` + `.env.example`
@@ -45,7 +45,7 @@ curl http://localhost:4000/api/health
 
 - [x] **Step 7**  — `backend/src/routes/index.ts` (root router)
 - [x] **Step 8**  — Leads controller + routes (full CRUD + pagination + search)
-- [x] **Step 9**  — Webhooks controller (inbound lead from landing page, Resend, Twilio)
+- [x] **Step 9**  — Webhooks controller (inbound lead from landing page, Twilio)
 - [x] **Step 10** — Dashboard controller + routes (stats, campaign chart, leads chart)
 - [x] **Step 11** — Templates controller + routes (email + sms CRUD)
 
@@ -74,10 +74,10 @@ curl http://localhost:4000/api/dashboard/stats
 - [x] **Step 13** — `emailValidator.service.ts` (Abstract API fallback — treats all as valid until key added)
 - [x] **Step 14** — `phoneValidator.service.ts` (libphonenumber-js, synchronous)
 - [x] **Step 15** — `email.queue.ts` + `sms.queue.ts` (Bull queue setup)
-- [x] **Step 16** — `email.worker.ts` (Resend batch.send, 5 concurrent, 100/job)
+- [x] **Step 16** — `email.worker.ts` (Nodemailer SMTP, 2 concurrent)
 - [x] **Step 17** — `sms.worker.ts` (Twilio messages.create, Promise.allSettled)
 - [x] **Step 18** — Campaigns controller + routes (all endpoints incl. parse-file, validate, send)
-- [x] **Step 19** — Resend + Twilio webhook handlers (bounce/delivery callbacks)
+- [x] **Step 19** — Twilio webhook handler (SMS delivery callbacks)
 
 **Phase 3 verification:**
 ```bash
@@ -177,7 +177,6 @@ GET    /api/dashboard/stats
 GET    /api/dashboard/campaign-chart       ?days
 GET    /api/dashboard/leads-chart
 POST   /api/webhooks/lead
-POST   /api/webhooks/resend
 POST   /api/webhooks/twilio
 ```
 
@@ -207,8 +206,11 @@ POST   /api/webhooks/twilio
 DATABASE_URL=postgresql://user:pass@localhost:5432/crm
 REDIS_HOST=localhost
 REDIS_PORT=6379
-RESEND_API_KEY=re_xxxx
-RESEND_FROM_EMAIL=noreply@yourdomain.com
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=your-dedicated-gmail@gmail.com
+SMTP_PASS=your-16-character-app-password
+SMTP_FROM=your-dedicated-gmail@gmail.com
 TWILIO_ACCOUNT_SID=ACxxxx
 TWILIO_AUTH_TOKEN=xxxx
 TWILIO_PHONE_NUMBER=+1xxxxxxxxxx
