@@ -11,11 +11,11 @@
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio",
-    "db:reset": "prisma migrate reset"
+    "db:reset": "prisma migrate reset",
+    "test": "vitest run"
   },
   "dependencies": {
     "@prisma/client": "^5.8.1",
-    "prisma": "^5.8.1",
     "axios": "^1.6.5",
     "bull": "^4.12.2",
     "compression": "^1.7.4",
@@ -28,7 +28,9 @@
     "libphonenumber-js": "^1.10.53",
     "morgan": "^1.10.0",
     "multer": "^1.4.5-lts.1",
+    "nodemailer": "^9.0.5",
     "papaparse": "^5.4.1",
+    "prisma": "^5.8.1",
     "resend": "^2.1.0",
     "twilio": "^4.20.1",
     "uuid": "^9.0.0",
@@ -43,11 +45,13 @@
     "@types/morgan": "^1.9.9",
     "@types/multer": "^1.4.11",
     "@types/node": "^20.11.5",
+    "@types/nodemailer": "^8.0.1",
     "@types/papaparse": "^5.3.14",
     "@types/uuid": "^9.0.7",
     "ts-node": "^10.9.2",
     "ts-node-dev": "^2.0.0",
-    "typescript": "^5.3.3"
+    "typescript": "^5.3.3",
+    "vitest": "^4.1.10"
   },
   "engines": {
     "node": ">=18.0.0"
